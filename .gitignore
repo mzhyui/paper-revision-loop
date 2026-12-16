@@ -1,0 +1,18 @@
+# Private machine state, caches and generated files
+/local/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+node_modules/
+.venv/
+.pytest_cache/
+.coverage
+build/
+dist/
+/runs/
