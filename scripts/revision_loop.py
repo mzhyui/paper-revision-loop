@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Manage one supervised paper revision campaign. Only explicit judge commands call P-Accept."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from p_accept_codex import judge_environment, provider_record
+from revision_checks import (
+    K, PERMUTATIONS, SIDECAR, Record, assess, digest, pdf_hash, peer_manifest, read_json,
+    require, review_record, string,
+)
+
+# A controller command can succeed while the supervising agent still has work.
+# "review" is the nonterminal warning phase written by older v1 campaigns.
+NEXT_ACTION = {
+    "baseline": "stage", "revise": "stage", "review": "stage",
+    "staged": "judge", "judging": "wait_or_resume", "interrupted": "resume",
+    "ready": "validate", "validation_started": "inspect_validation",
+    "plateau": "report", "budget_exhausted": "report", "blocked": "report",
+    "validation_incomplete": "report", "validation_review": "report", "validated": "report",
+}
+
+
+def save(path: Path, data: Record) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def summary(state: Record) -> Record:
+    phase = state["phase"]
+    action = NEXT_ACTION[phase]
+    limit = state["config"]["max_revisions"]
+    rows = []
+    for item in state["iterations"]:
+        check = item["review"]
+        rows.append({key: item[key] for key in ("index", "pdf_sha256", "directory")} |
+                    {key: check[key] for key in ("summary", "blocked", "resolved")} |
+                    item.get("result", {}))
+    return {key: state[key] for key in ("phase", "best", "plateau", "validation", "attempts")} | {
+        "iterations": rows, "max_revisions": limit,
+        "revisions_remaining": limit - max(0, len(rows) - 1),
+        "next_action": action, "finish_gate": phase if action == "report" else None,
+        "stage2_planned": "elite" in state["pools"],
+    }
+
+
+def persist(root: Path, state: Record) -> None:
+    save(root / "state.json", state)
+    save(root / "trajectory.json", summary(state))
+
+
+def init(root: Path, args: argparse.Namespace) -> None:
+    require(not root.exists(), "Choose a new run directory")
+    require(not any((parent / ".git").is_file() or (parent / ".git" / "HEAD").is_file()
+                    for parent in root.parents),
+            "Keep private runs outside Git repositories")
+    require(1900 <= args.ref_year <= args.year <= 2200, "Check target and reference years")
+    require(args.workers > 0 and args.timeout > 0, "Workers and timeout must be positive")
+    for spec in [args.model] + ([args.ensemble_model] if args.ensemble_model is not None else []):
+        require(bool(re.fullmatch(r"codex:[A-Za-z0-9][A-Za-z0-9._/-]*", spec)),
+                "Choose an explicit codex:MODEL")
+    require(args.model != args.ensemble_model, "Choose distinct ensemble models")
+    config = {k: getattr(args, k) for k in ("venue", "year", "ref_year", "model", "ensemble_model",
+                                            "workers", "seed", "timeout", "max_revisions")}
+    config["venue"] = string(args.venue, "venue")
+    if args.scope_approval is not None:
+        config["scope_approval"] = string(args.scope_approval, "campaign scope_approval")
+    if args.codex_provider is not None:
+        config["codex_provider"] = provider_record(args.codex_provider)
+    groups = {"dev": args.dev, "val": args.val}
+    if args.elite:
+        groups["elite"] = args.elite
+    pools, seen = {}, set()
+    for group, directory in groups.items():
+        pools[group] = peer_manifest(directory, group, config, seen)
+    state = dict(version=1, config=config, pools=pools, phase="baseline", iterations=[],
+                 best=None, plateau=0, attempts=[], validation=None)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        staging = Path(tmp) / "campaign"
+        staging.mkdir(mode=0o700)
+        for group, directory in groups.items():
+            dest = staging / group
+            dest.mkdir()
+            for name in [*pools[group]["peers"], SIDECAR]:
+                shutil.copyfile(directory / name, dest / name)
+            verify_pool(staging, state, group)
+        persist(staging, state)
+        staging.rename(root)
+
+
+def verify_pool(root: Path, state: Record, group: str) -> None:
+    observed = peer_manifest(root / group, group, state["config"], set())
+    require(observed == state["pools"][group], f"Frozen {group} reference pool changed")
+
+
+def stage(root: Path, state: Record, args: argparse.Namespace) -> None:
+    require(NEXT_ACTION[state["phase"]] == "stage", "Cannot stage in this phase")
+    items = state["iterations"]
+    index = len(items)
+    require(index <= state["config"]["max_revisions"], "Revision budget exhausted")
+    sha = pdf_hash(args.pdf)
+    require(all(sha != peer["sha256"] for pool in state["pools"].values()
+                for peer in pool["peers"].values()), "Candidate matches a peer")
+    require(all(sha != item["pdf_sha256"] for item in items), "Draft was already evaluated")
+    review = review_record(args.review, sha, items[-1] if items else None,
+                           state["config"].get("scope_approval"))
+    directory = root / f"iter_{index:02d}"
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        snapshot = Path(tmp) / "candidate.pdf"
+        shutil.copyfile(args.pdf, snapshot)
+        require(pdf_hash(snapshot) == sha, "Candidate changed while staging")
+        directory.mkdir()
+        snapshot.rename(directory / "candidate.pdf")
+    items.append(dict(index=index, pdf_sha256=sha, directory=directory.name, review=review,
+                      review_note=args.review_note, staged=now()))
+    state["phase"] = "staged"
+    persist(root, state)
+
+
+def check_draft(root: Path, item: Record) -> Path:
+    candidate = root / item["directory"] / "candidate.pdf"
+    require(pdf_hash(candidate) == item["pdf_sha256"], "Staged draft changed")
+    for path, expected in item["review"]["evidence_sha256"].items():
+        require(digest(Path(path)) == expected, f"Reviewed evidence changed at {path}")
+    return candidate
+
+
+def advance(state: Record, result: Record) -> None:
+    items = state["iterations"]
+    item = items[-1]
+    item["result"] = result
+    index = item["index"]
+    review = item["review"]
+    previous = {issue for row in items[:-1] for issue in row["review"]["resolved"]}
+    new_fixes = set(review["resolved"]) - previous
+    state["plateau"] = state["plateau"] + 1 if index and not new_fixes else 0
+    eligible = not review["blocked"] and result["sanity"] == "pass"
+    if eligible:
+        best = state["best"]
+        if (best is None or new_fixes or not result["reasons"]
+                or result["llr"] > items[best]["result"]["llr"]):
+            state["best"] = index
+    if result["sanity"] == "fail":
+        state["phase"] = "blocked"
+    elif eligible and not result["reasons"]:
+        state["phase"] = "ready"
+    elif index >= state["config"]["max_revisions"]:
+        state["phase"] = "budget_exhausted"
+    elif state["plateau"] >= 2:
+        state["phase"] = "plateau"
+    else:
+        # Warnings rule out selection, but the author can still resolve verified issues.
+        state["phase"] = "revise"
+
+
+def command(root: Path, state: Record, mode: str, binary: str, candidate: Path, out: Path) -> list[str]:
+    config = state["config"]
+    group = "val" if mode == "validate" else "dev"
+    cmd = [binary, "evaluate", "--candidate", str(candidate), "--refs-dir", str(root / group),
+           "--out", str(out / "report.pdf"), "--k", str(K), "--permutations", str(PERMUTATIONS)]
+    for key in ("venue", "year", "ref_year", "model", "workers", "seed"):
+        cmd.extend(["--" + key.replace("_", "-"), str(config[key])])
+    if mode == "probe":
+        cmd.append("--no-cache")
+    else:
+        cmd.extend(["--checkpoint", str(root / f"{group}.jsonl")])
+    if group == "val" and "elite" in state["pools"]:
+        cmd.extend(["--oral-refs-dir", str(root / "elite"), "--oral-k", str(K)])
+    else:
+        cmd.append("--no-oral")
+    if group == "val" and config["ensemble_model"]:
+        cmd.extend(["--ensemble-model", config["ensemble_model"]])
+    return cmd
+
+
+def invoke(cmd: list[str], out: Path, timeout: int, env: dict[str, str] | None = None) -> int:
+    with (out / "judge.log").open("xb") as log:
+        proc = subprocess.Popen(cmd, cwd=out, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        try:
+            return proc.wait(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+
+
+def evaluate(root: Path, state: Record, args: argparse.Namespace) -> None:
+    mode = args.action
+    final = mode == "validate"
+    allowed = {"judge": ("staged",), "resume": ("interrupted", "judging"),
+               "validate": ("ready",), "probe": ("staged",)}
+    require(state["phase"] in allowed[mode], f"Cannot {mode} in phase {state['phase']}")
+    item = state["iterations"][-1]
+    if mode == "probe":
+        require(item["index"] == 0, "Probe only the staged baseline")
+    if final:
+        require(state["validation"] is None and state["best"] == item["index"],
+                "Validation is reserved for the frozen finalist")
+        require(not item["review"]["blocked"] and item["result"]["sanity"] == "pass"
+                and not item["result"]["reasons"],
+                "Finalist did not pass development checks")
+    group = "val" if final else "dev"
+    verify_pool(root, state, group)
+    if final and "elite" in state["pools"]:
+        verify_pool(root, state, "elite")
+    candidate = check_draft(root, item)
+    binary = shutil.which(args.p_accept)
+    require(binary is not None, "P-Accept executable unavailable. Use --p-accept PATH")
+    executable = str(Path(binary).absolute())
+    fingerprint = digest(Path(executable))
+    require(state.setdefault("judge_sha256", fingerprint) == fingerprint, "Judge executable changed")
+    # Check the frozen route before reserving a holdout or starting an attempt.
+    with judge_environment(state["config"].get("codex_provider")) as env:
+        run_attempt(root, state, mode, executable, candidate, env)
+
+
+def run_attempt(root: Path, state: Record, mode: str, executable: str, candidate: Path,
+                env: dict[str, str] | None) -> None:
+    item = state["iterations"][-1]
+    final = mode == "validate"
+    group = "val" if final else "dev"
+    out = root / item["directory"] / f"{mode}_{len(state['attempts']) + 1:02d}"
+    out.mkdir()
+    cmd = command(root, state, mode, executable, candidate, out)
+    attempt = dict(action=mode, started=now(), directory=str(out.relative_to(root)),
+                   iteration=item["index"], status="started")
+    state["attempts"].append(attempt)
+    save(out / "invocation.json", {"argv": cmd, "pdf_sha256": item["pdf_sha256"]})
+    if final:
+        # Reserve the only holdout attempt durably before any model can see it.
+        state["phase"] = "validation_started"
+        state["validation"] = {"iteration": item["index"], "pdf_sha256": item["pdf_sha256"]}
+    elif mode != "probe":
+        state["phase"] = "judging"
+    persist(root, state)
+    try:
+        rc = invoke(cmd, out, state["config"]["timeout"], env)
+        attempt["exit_code"] = rc
+        require(rc == 0, f"P-Accept exited {rc}. Inspect {out / 'judge.log'}")
+        check_draft(root, item)
+        verify_pool(root, state, group)
+        if final and "elite" in state["pools"]:
+            verify_pool(root, state, "elite")
+        report = read_json(out / "report.json")
+        attempt["report_sha256"] = digest(out / "report.json")
+        pdf_hash(out / "report.pdf")
+        digest(out / "report.md")
+        result = assess(report, state["config"], state["pools"], candidate, final)
+        if final:
+            state["validation"]["result"] = result
+            state["phase"] = "validation_review" if result["reasons"] else "validated"
+        else:
+            feedback = result.pop("feedback")
+            if mode == "probe":
+                attempt["result"] = result
+            else:
+                save(out / "feedback.json", feedback)
+                advance(state, result)
+        attempt["status"] = "completed"
+    except (Exception, KeyboardInterrupt) as error:
+        attempt["status"] = "incomplete"
+        attempt["error"] = type(error).__name__
+        if final:
+            state["phase"] = "validation_incomplete"
+        elif mode != "probe":
+            state["phase"] = "blocked" if attempt.get("exit_code") in (0, 2) else "interrupted"
+        raise
+    finally:
+        attempt["ended"] = now()
+        persist(root, state)
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--run", type=Path, required=True, help="Private campaign directory outside Git")
+    commands = cli.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("init", help="Freeze protocol and disjoint reference pools")
+    for name in ("venue", "model"):
+        start.add_argument("--" + name, required=True)
+    for name in ("year", "ref-year"):
+        start.add_argument("--" + name, type=int, required=True)
+    for name in ("dev", "val", "elite"):
+        start.add_argument("--" + name, type=Path, required=name != "elite")
+    start.add_argument("--ensemble-model", help="Optional second Codex model for final review")
+    start.add_argument("--codex-provider", help="Freeze the active custom Responses provider ID")
+    start.add_argument("--workers", type=int, default=6)
+    start.add_argument("--seed", type=int, default=42)
+    start.add_argument("--timeout", type=int, default=3600, help="Seconds per evaluation")
+    start.add_argument("--max-revisions", type=int, choices=range(1, 6), default=3)
+    start.add_argument("--scope-approval", help="Reference to existing edit permission covering all revisions")
+    submit = commands.add_parser("stage", help="Snapshot candidate.pdf and its review")
+    submit.add_argument("--pdf", type=Path, required=True)
+    submit.add_argument("--review", type=Path, required=True)
+    submit.add_argument("--review-note", help="Optional context on a previous evaluation")
+    for name, help_text in (
+        ("judge", "Run the staged development evaluation"),
+        ("resume", "Retry an interrupted development evaluation with its checkpoint"),
+        ("probe", "Measure baseline repeatability with an independent uncached evaluation"),
+        ("validate", "Spend the single held-out evaluation on the frozen finalist"),
+    ):
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--p-accept", default="p-accept", help="Installed P-Accept 3.0 executable")
+    commands.add_parser("status", help="Print the trajectory without running a judge")
+    return cli
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    root = args.run.expanduser().resolve()
+    try:
+        if args.action == "init":
+            init(root, args)
+        # Lock the directory, since the state file is replaced atomically.
+        directory = os.open(root, os.O_RDONLY)
+        try:
+            if args.action != "status":
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state = read_json(root / "state.json")
+            require(state["version"] == 1, "Unknown campaign schema")
+            if args.action == "stage":
+                stage(root, state, args)
+            elif args.action not in ("init", "status"):
+                evaluate(root, state, args)
+            print(json.dumps(summary(state), indent=2, ensure_ascii=False))
+        finally:
+            os.close(directory)
+        return 0
+    except BlockingIOError:
+        print("Campaign is busy", file=sys.stderr)
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f"Revision loop stopped ({type(exc).__name__}) {exc}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

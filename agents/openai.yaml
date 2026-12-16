@@ -1,0 +1,4 @@
+interface:
+  display_name: "Paper Revision Loop"
+  short_description: "Revise papers with evidence and blind P-Accept reviews"
+  default_prompt: "Use $paper-revision-loop to check the writing, methods and evaluation and run the authorized campaign through its finish gate."
