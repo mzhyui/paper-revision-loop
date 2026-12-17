@@ -104,7 +104,7 @@ def review_record(path: Path, pdf_sha: str, parent: Record | None,
             and all(type(v) is bool for v in checks.values()), f"Use boolean checks {CHECKS}")
     blocked = [name for name in CHECKS if not checks[name]]
     evidence(review.get("verification"))
-    if parent_sha:
+    if parent_sha or review.get("selected") not in (None, "unchanged"):
         # A revision may cite its own authorization. Never replace an invalid explicit value.
         review["scope_approval"] = string(review.get("scope_approval", campaign_approval),
                                           "scope_approval")

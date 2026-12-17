@@ -1,6 +1,6 @@
 # paper-revision-loop
 
-Supervise manuscript revision with evidence checks and blind peer review. See [SKILL.md](SKILL.md) for the workflow and prerequisites.
+Audit feasibility and published alternatives, compare writing candidates under a shared research direction and preserve blind P-Accept review records. See [SKILL.md](SKILL.md) for the workflow and prerequisites.
 
 ## Install
 
@@ -14,6 +14,8 @@ python3 scripts/install_skill.py --target codex ./paper-revision-loop
 ```
 
 Use `--target claude` for Claude Code or `--target agy` for Antigravity.
+Install `edit-paper-with-history` on every writing host. For cross-harness writing, also install `harness-delegate` on the supervisor host. The Python controller uses the standard library. The [controller guide](references/controller.md) covers the separate P-Accept installation, pre-audit and private archive.
+
 To work on the standalone repository, clone it directly.
 
 ```sh

@@ -16,6 +16,9 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from campaign_audit import pre_audit
+from candidate_review import SUBSTANTIVE, prepare
+from provenance import record_attempt, record_tree, require_new_outputs, save, verify_archive, write_index
 from p_accept_codex import judge_environment, provider_record
 from revision_checks import (
     K, PERMUTATIONS, SIDECAR, Record, assess, digest, pdf_hash, peer_manifest, read_json,
@@ -25,21 +28,14 @@ from revision_checks import (
 # A controller command can succeed while the supervising agent still has work.
 # "review" is the nonterminal warning phase written by older v1 campaigns.
 NEXT_ACTION = {
+    "pre_audit": "pre-audit", "audited": "init", "infeasible": "report",
+    "reassessment_required": "report",
     "baseline": "stage", "revise": "stage", "review": "stage",
     "staged": "judge", "judging": "wait_or_resume", "interrupted": "resume",
     "ready": "validate", "validation_started": "inspect_validation",
     "plateau": "report", "budget_exhausted": "report", "blocked": "report",
     "validation_incomplete": "report", "validation_review": "report", "validated": "report",
 }
-
-
-def save(path: Path, data: Record) -> None:
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
 
 
 def now() -> str:
@@ -49,6 +45,20 @@ def now() -> str:
 def summary(state: Record) -> Record:
     phase = state["phase"]
     action = NEXT_ACTION[phase]
+    audit = {}
+    if state["version"] == 2:
+        audit = {"audits": state["audits"], "frozen": state.get("frozen"),
+                 "responses": state.get("responses", {})}
+        audit["pending_responses"] = [
+            {"directory": a["directory"], "report_sha256": a["report_sha256"]}
+            for a in state["attempts"]
+            if a["status"] == "completed" and a["action"] != "probe"
+            and a["directory"] not in state["responses"]
+        ]
+        if not state["config"]:
+            return dict(audit, phase=phase, next_action=action,
+                        finish_gate=phase if action == "report" else None,
+                        revisions_remaining=None)
     limit = state["config"]["max_revisions"]
     rows = []
     for item in state["iterations"]:
@@ -56,7 +66,9 @@ def summary(state: Record) -> Record:
         rows.append({key: item[key] for key in ("index", "pdf_sha256", "directory")} |
                     {key: check[key] for key in ("summary", "blocked", "resolved")} |
                     item.get("result", {}))
-    return {key: state[key] for key in ("phase", "best", "plateau", "validation", "attempts")} | {
+        if "selection" in item:
+            rows[-1]["selection"] = item["selection"]
+    return audit | {key: state[key] for key in ("phase", "best", "plateau", "validation", "attempts")} | {
         "iterations": rows, "max_revisions": limit,
         "revisions_remaining": limit - max(0, len(rows) - 1),
         "next_action": action, "finish_gate": phase if action == "report" else None,
@@ -67,13 +79,28 @@ def summary(state: Record) -> Record:
 def persist(root: Path, state: Record) -> None:
     save(root / "state.json", state)
     save(root / "trajectory.json", summary(state))
+    if state["version"] == 2:
+        write_index(root, state)
 
 
-def init(root: Path, args: argparse.Namespace) -> None:
+def begin(root: Path, source: Path) -> None:
     require(not root.exists(), "Choose a new run directory")
     require(not any((parent / ".git").is_file() or (parent / ".git" / "HEAD").is_file()
                     for parent in root.parents),
             "Keep private runs outside Git repositories")
+    state = dict(version=2, phase="pre_audit", config={}, pools={}, audits=[], artifacts={},
+                 iterations=[], best=None, plateau=0, attempts=[], validation=None, responses={})
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        staging = Path(tmp) / "campaign"
+        staging.mkdir(mode=0o700)
+        pre_audit(staging, state, source, now())
+        persist(staging, state)
+        staging.rename(root)
+
+
+def init(root: Path, state: Record, args: argparse.Namespace) -> None:
+    require(state["phase"] == "audited", "Complete a feasible pre-audit before init")
     require(1900 <= args.ref_year <= args.year <= 2200, "Check target and reference years")
     require(args.workers > 0 and args.timeout > 0, "Workers and timeout must be positive")
     for spec in [args.model] + ([args.ensemble_model] if args.ensemble_model is not None else []):
@@ -83,6 +110,7 @@ def init(root: Path, args: argparse.Namespace) -> None:
     config = {k: getattr(args, k) for k in ("venue", "year", "ref_year", "model", "ensemble_model",
                                             "workers", "seed", "timeout", "max_revisions")}
     config["venue"] = string(args.venue, "venue")
+    require(config["venue"] == state["frozen"]["venue"], "Venue differs from the writing specification")
     if args.scope_approval is not None:
         config["scope_approval"] = string(args.scope_approval, "campaign scope_approval")
     if args.codex_provider is not None:
@@ -90,23 +118,26 @@ def init(root: Path, args: argparse.Namespace) -> None:
     groups = {"dev": args.dev, "val": args.val}
     if args.elite:
         groups["elite"] = args.elite
+    manifest = root / "campaign_manifest.json"
+    require_new_outputs(root, *groups, manifest.name)
     pools, seen = {}, set()
     for group, directory in groups.items():
         pools[group] = peer_manifest(directory, group, config, seen)
-    state = dict(version=1, config=config, pools=pools, phase="baseline", iterations=[],
-                 best=None, plateau=0, attempts=[], validation=None)
-    root.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
-        staging = Path(tmp) / "campaign"
-        staging.mkdir(mode=0o700)
+    state.update(config=config, pools=pools, phase="baseline")
+    config["p_accept_release"] = string(args.p_accept_release, "P-Accept release")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        staging = Path(tmp)
         for group, directory in groups.items():
             dest = staging / group
             dest.mkdir()
             for name in [*pools[group]["peers"], SIDECAR]:
                 shutil.copyfile(directory / name, dest / name)
             verify_pool(staging, state, group)
-        persist(staging, state)
-        staging.rename(root)
+        for group in groups:
+            (staging / group).rename(root / group)
+    save(manifest, {key: state[key] for key in ("config", "pools", "frozen")})
+    state["artifacts"][manifest.name] = digest(manifest)
+    persist(root, state)
 
 
 def verify_pool(root: Path, state: Record, group: str) -> None:
@@ -126,14 +157,23 @@ def stage(root: Path, state: Record, args: argparse.Namespace) -> None:
     review = review_record(args.review, sha, items[-1] if items else None,
                            state["config"].get("scope_approval"))
     directory = root / f"iter_{index:02d}"
+    item = dict(index=index, pdf_sha256=sha, directory=directory.name, review=review,
+                review_note=args.review_note, staged=now())
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        snapshot = Path(tmp) / "candidate.pdf"
+        folder = Path(tmp) / directory.name
+        folder.mkdir()
+        snapshot = folder / "candidate.pdf"
         shutil.copyfile(args.pdf, snapshot)
         require(pdf_hash(snapshot) == sha, "Candidate changed while staging")
-        directory.mkdir()
-        snapshot.rename(directory / "candidate.pdf")
-    items.append(dict(index=index, pdf_sha256=sha, directory=directory.name, review=review,
-                      review_note=args.review_note, staged=now()))
+        if state["version"] == 2:
+            item["selection"] = prepare(folder, args.review, review, state, sha)
+        folder.rename(directory)
+    if state["version"] == 2:
+        record_tree(root, state, directory)
+        if items:
+            prior = state["attempts"][-1]["directory"]
+            state["responses"][prior] = str(directory.relative_to(root) / "review_response.md")
+    items.append(item)
     state["phase"] = "staged"
     persist(root, state)
 
@@ -154,6 +194,9 @@ def advance(state: Record, result: Record) -> None:
     review = item["review"]
     previous = {issue for row in items[:-1] for issue in row["review"]["resolved"]}
     new_fixes = set(review["resolved"]) - previous
+    if "selection" in item:
+        impacts = item["selection"]["impact"]
+        new_fixes = {issue for issue in new_fixes if impacts[issue] in SUBSTANTIVE}
     state["plateau"] = state["plateau"] + 1 if index and not new_fixes else 0
     eligible = not review["blocked"] and result["sanity"] == "pass"
     if eligible:
@@ -235,6 +278,10 @@ def evaluate(root: Path, state: Record, args: argparse.Namespace) -> None:
     fingerprint = digest(Path(executable))
     require(state.setdefault("judge_sha256", fingerprint) == fingerprint, "Judge executable changed")
     # Check the frozen route before reserving a holdout or starting an attempt.
+    if state["attempts"] and state["attempts"][-1]["status"] == "started":
+        previous = state["attempts"][-1]
+        previous.update(status="incomplete", error="UnfinishedAttempt", observed=now())
+        record_attempt(root, state, previous)
     with judge_environment(state["config"].get("codex_provider")) as env:
         run_attempt(root, state, mode, executable, candidate, env)
 
@@ -251,6 +298,7 @@ def run_attempt(root: Path, state: Record, mode: str, executable: str, candidate
                    iteration=item["index"], status="started")
     state["attempts"].append(attempt)
     save(out / "invocation.json", {"argv": cmd, "pdf_sha256": item["pdf_sha256"]})
+    record_attempt(root, state, attempt)
     if final:
         # Reserve the only holdout attempt durably before any model can see it.
         state["phase"] = "validation_started"
@@ -292,6 +340,7 @@ def run_attempt(root: Path, state: Record, mode: str, executable: str, candidate
         raise
     finally:
         attempt["ended"] = now()
+        record_attempt(root, state, attempt)
         persist(root, state)
 
 
@@ -299,6 +348,15 @@ def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--run", type=Path, required=True, help="Private campaign directory outside Git")
     commands = cli.add_subparsers(dest="action", required=True)
+    audit = commands.add_parser("pre-audit", help="Record a research decision before writing")
+    audit.add_argument("--audit", required=True, type=Path, help="Pre-audit JSON")
+    change = commands.add_parser("direction-change", help="Close development for reassessment")
+    change.add_argument("--proposal", required=True, type=Path)
+    response = commands.add_parser("respond", help="Archive a review disposition after closure")
+    response.add_argument("--response", required=True, type=Path)
+    response.add_argument("--report-sha256", required=True)
+    response.add_argument("--attempt", help="Attempt directory from status if hashes coincide")
+    commands.add_parser("verify", help="Check archived evidence, peer pools and review records")
     start = commands.add_parser("init", help="Freeze protocol and disjoint reference pools")
     for name in ("venue", "model"):
         start.add_argument("--" + name, required=True)
@@ -306,6 +364,7 @@ def parser() -> argparse.ArgumentParser:
         start.add_argument("--" + name, type=int, required=True)
     for name in ("dev", "val", "elite"):
         start.add_argument("--" + name, type=Path, required=name != "elite")
+    start.add_argument("--p-accept-release", default="3.0.0", help="Declared P-Accept version and revision")
     start.add_argument("--ensemble-model", help="Optional second Codex model for final review")
     start.add_argument("--codex-provider", help="Freeze the active custom Responses provider ID")
     start.add_argument("--workers", type=int, default=6)
@@ -329,24 +388,74 @@ def parser() -> argparse.ArgumentParser:
     return cli
 
 
+def disposition(root: Path, state: Record, args: argparse.Namespace) -> None:
+    require(state["version"] == 2, "Legacy campaigns do not support new dispositions")
+    if args.action == "direction-change":
+        require(state["phase"] in ("baseline", "revise"), "Development is not open")
+        path = root / "direction_change.md"
+        note = string(args.proposal.read_text(encoding="utf-8"), "direction proposal")
+        state.update(phase="reassessment_required", direction_change=path.name)
+    else:
+        require(NEXT_ACTION[state["phase"]] == "report" and state["attempts"],
+                "Record separate dispositions after the finish gate")
+        matches = [a["directory"] for a in summary(state)["pending_responses"]
+                   if a["report_sha256"] == args.report_sha256
+                   and (args.attempt is None or a["directory"] == args.attempt)]
+        require(len(matches) == 1, "Identify one unanswered report by digest and optionally --attempt")
+        path = root / matches[0] / "response.md"
+        note = string(args.response.read_text(encoding="utf-8"), "response")
+        state["responses"][matches[0]] = str(path.relative_to(root))
+    with path.open("x", encoding="utf-8") as target:
+        target.write(note)
+    state["artifacts"][str(path.relative_to(root))] = digest(path)
+    persist(root, state)
+
+
+def dispatch(root: Path, state: Record, args: argparse.Namespace) -> None:
+    require(state["version"] in (1, 2), "Unknown campaign schema")
+    if args.action == "status":
+        return
+    if state["version"] == 2 or args.action == "verify":
+        verify_archive(root, state)
+    if args.action == "verify":
+        if state["version"] == 2:
+            require(read_json(root / "trajectory.json") == summary(state), "Trajectory mismatch")
+        for group in state["pools"]:
+            verify_pool(root, state, group)
+    elif args.action == "pre-audit":
+        pre_audit(root, state, args.audit, now())
+        persist(root, state)
+    elif args.action == "init":
+        init(root, state, args)
+    elif args.action in ("direction-change", "respond"):
+        disposition(root, state, args)
+    elif args.action == "stage":
+        stage(root, state, args)
+    else:
+        evaluate(root, state, args)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     root = args.run.expanduser().resolve()
     try:
-        if args.action == "init":
-            init(root, args)
+        if not root.exists():
+            require(args.action == "pre-audit", "Begin with pre-audit --audit FILE")
+            begin(root, args.audit)
+            print(json.dumps(summary(read_json(root / "state.json")), indent=2, ensure_ascii=False))
+            return 0
         # Lock the directory, since the state file is replaced atomically.
         directory = os.open(root, os.O_RDONLY)
         try:
             if args.action != "status":
                 fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = read_json(root / "state.json")
-            require(state["version"] == 1, "Unknown campaign schema")
-            if args.action == "stage":
-                stage(root, state, args)
-            elif args.action not in ("init", "status"):
-                evaluate(root, state, args)
-            print(json.dumps(summary(state), indent=2, ensure_ascii=False))
+            dispatch(root, state, args)
+            result = summary(state)
+            if args.action == "verify":
+                result["verification"] = ("archive" if state["version"] == 2 else
+                                          "legacy candidate, peer and recorded report hashes only")
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         finally:
             os.close(directory)
         return 0

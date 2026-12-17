@@ -15,6 +15,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import revision_loop as loop
+from campaign_audit import DIRECTION, FEASIBILITY, PUBLICATION, WRITING
+from candidate_review import EDITORIAL
 from revision_checks import CHECKS, DIMENSIONS, SIDECAR, assess, digest, read_json
 
 
@@ -79,7 +81,25 @@ def report(root: Path, candidate: Path, final: bool = False, outcomes: str = "WW
     return payload
 
 
-class CampaignTests(unittest.TestCase):
+def audit_fixture(base: Path) -> dict:
+    (base / "SKILL.md").write_text("---\nname: edit-paper-with-history\n---\n")
+    return dict(verdict="feasible", reason="Computable with stored observations",
+                controller=dict(harness="agy", model="controller"),
+                writers={"a": dict(harness="claude", model="first")},
+                questions=[dict(question=q, value="Choice of score", alternative="Weak labels",
+                                decision="Compare with likelihood") for q in ("Who fails?", "Why?")],
+                searches=[dict(source="Proceedings", query="model evaluation",
+                               date="2026-12-01", findings="Controlled baselines")],
+                papers=[dict.fromkeys(PUBLICATION, "Synthetic work") | dict(year=2025, verified=True)],
+                direction=dict.fromkeys(DIRECTION, "Audit losses") | dict(question="Who fails?"),
+                writing=dict.fromkeys(WRITING, "Scientific prose") | dict(venue="ICLR"),
+                feasibility=dict.fromkeys(FEASIBILITY, "Rescore the archive"),
+                comparisons={"a": "Reference", "b": "Token margin"},
+                simple_baseline="a", competitive_baseline="b", evaluation_plan="Pair examples",
+                editing_skill="SKILL.md", existing_pdf="draft_v0.pdf")
+
+
+class CampaignCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -103,6 +123,15 @@ class CampaignTests(unittest.TestCase):
         self.outcomes = "WWL"
         self.sanity = "pass"
         self.commands = []
+        self.audit = self.base / "audit.json"
+        self.audit_data = audit_fixture(self.base)
+        write(self.audit, self.audit_data)
+        self.receipt.update(
+            editorial=dict.fromkeys(EDITORIAL, "Checked the text"), editorial_pass=True,
+            direction_change="preserved", direction_review="Consistent scope",
+            claims=[dict(locator="Table 2", finding="Lower", test="Recomputed", evidence="rows")],
+            comparisons={"a": "Table 2 row 2", "b": "Table 2 row 3"},
+            sources=["verification.md"], brief="verification.md", selected="unchanged", selection_reason="Original draft")
 
     def cli(self, *args: str, error: str = "") -> dict:
         argv = ["--run", str(self.root), *args]
@@ -117,7 +146,24 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         return json.loads(out.getvalue())
 
+    def candidate(self, key="a") -> dict:
+        frozen = read_json(self.root / "state.json")["frozen"]
+        return dict(brief_sha256=digest(self.proof), writer=frozen["writers"][key], draft=self.pdf.name, history="history.md",
+                    editor_sha256=frozen["editor_sha256"], receipt="verification.md",
+                    assessment="Evidence and register checked")
+
     def stage(self, **changes) -> dict:
+        state = read_json(self.root / "state.json")
+        if state["version"] == 2:
+            frozen = state["frozen"]
+            self.receipt.update(direction_sha256=frozen["direction_sha256"],
+                                writing_sha256=frozen["writing_sha256"])
+            if state["iterations"]:
+                self.receipt.update(responds_to=state["attempts"][-1]["report_sha256"],
+                                    revision_plan="verification.md", review_response="verification.md",
+                                    selected="a", candidates={"a": self.candidate()},
+                                    editing_skill="edit-paper-with-history",
+                                    impact=dict.fromkeys(changes.get("resolved", {}), "correction"))
         write(self.review, dict(self.receipt, pdf_sha256=digest(self.pdf)) | changes)
         return self.cli("stage", "--pdf", str(self.pdf), "--review", str(self.review))
 
@@ -141,6 +187,12 @@ class CampaignTests(unittest.TestCase):
         (out / "report.pdf").write_bytes(b"%PDF-1.5 report")
         (out / "report.md").write_text("Synthetic report")
         return 0
+
+
+class CampaignTests(CampaignCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.cli("pre-audit", "--audit", str(self.audit))
 
     def test_frozen_pools_pilot_revision_and_one_shot_validation(self) -> None:
         self.cli(*self.args)
@@ -208,7 +260,7 @@ class CampaignTests(unittest.TestCase):
             records = {**raw, "val_1.pdf": raw["val_1.pdf"] | {key: value}}
             write(val / SIDECAR, records)
             self.cli(*self.args, error="overlapping")
-            self.assertFalse(self.root.exists())
+            self.assertEqual(self.cli("status")["phase"], "audited")
         write(val / SIDECAR, raw)
         (val / "val_0.pdf").write_bytes((self.base / "dev/dev_4.pdf").read_bytes())
         self.cli(*self.args, error="overlapping")
@@ -304,7 +356,7 @@ class CampaignTests(unittest.TestCase):
             feedback = read_json(self.root / result["attempts"][-1]["directory"] / "feedback.json")
             self.assertEqual(feedback["sanity"], self.sanity)
             path = self.root / "state.json"
-            write(path, read_json(path) | {"phase": "review"})
+            write(path, read_json(path) | {"phase": "review", "version": 1})
             old = digest(path)
             legacy = self.cli("status")
             self.assertEqual(digest(path), old)

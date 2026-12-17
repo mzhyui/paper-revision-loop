@@ -20,6 +20,21 @@ Add `--codex-provider custom` to the `init` command below. Pass `--p-accept "$PA
 
 For standalone P-Accept, prefix the usual evaluation options with `python3 "$SCRIPTS/p_accept_codex.py" --codex-provider custom --p-accept "$PA" evaluate --model "codex:$JUDGE_MODEL"`. Use separate checkpoints for different endpoints. Only this process tree receives the temporary launcher. It preserves the empty working directory, read-only sandbox, disabled tools and ignored user configuration. Codex receives the bearer credential through a process environment variable. Other user settings, including hooks and MCP servers, stay outside the judge.
 
+## Pre-audit and initialization
+
+New campaigns use schema 2. The supervisor can run from Codex, Claude Code or Agy. Use the same controller path on that host. Prepare the [scientific pre-audit](pre-audit.md) first. Choose a private run path outside Git. The first audit creates the directory. Later audit decisions use the same directory.
+
+```bash
+LOOP=/path/to/paper-revision-loop/scripts/revision_loop.py
+RUN="$HOME/paper-runs/study-01"
+NOTES=/private/preparation
+python3 "$LOOP" --help
+python3 "$LOOP" --run "$RUN" pre-audit --audit "$NOTES/audit.json"
+python3 "$LOOP" --run "$RUN" status
+```
+
+Only a feasible audit opens `init`. For an existing schema 1 campaign, use `status` directly. The legacy receipt and phase rules still work without adding retroactive records.
+
 ## Freeze the inputs
 
 Prepare exactly ten relevant accepted PDFs per directory, lowercase `.pdf`, plus P-Accept's `peer_provenance.json` keyed by filename. Use the same venue spelling and reference year throughout. Each entry looks like this.
@@ -41,16 +56,13 @@ Use local verified copies or P-Accept's `search-peers` workflow after checking i
 Development and validation accept main, poster, accept, accepted, spotlight, oral or award. Elite accepts only spotlight, oral or award. Preserve the venue distribution. If tier distinctions are unavailable, report that evaluator discrimination is unverified. Never fabricate labels. Omit `--elite` at initialization for a declared Stage 1 only assessment, which always ends with human review.
 
 ```bash
-LOOP=/path/to/paper-revision-loop/scripts/revision_loop.py
-RUN="$HOME/paper-runs/study-01"
-python3 "$LOOP" --help
 python3 "$LOOP" --run "$RUN" init \
   --venue ICLR --year 2027 --ref-year 2026 --model "codex:$JUDGE_MODEL" \
   --dev refs_dev --val refs_val --elite refs_elite \
   --seed 42 --workers 6 --max-revisions 3 --timeout 3600
 ```
 
-Choose an unused private path outside Git. Initialization snapshots the pools and records the protocol. Agents sharing an OS account may still read each other's files. Isolate the author workspace from the campaign and peer directories. A second distinct `--ensemble-model codex:MODEL` applies only to validation. The primary dossier alone is exported by P-Accept, so ensemble results require human review.
+Use the audited run and the same venue ID. Pass `--p-accept-release` with the verified release and revision when known. The default declaration is 3.0.0. Initialization snapshots the pools and records the protocol. Agents sharing an OS account may still read each other's files. Isolate the author workspace from the campaign and peer directories. A second distinct `--ensemble-model codex:MODEL` applies only to validation. The primary dossier alone is exported by P-Accept, so ensemble results require human review.
 
 If the user has authorized edits across the campaign, add `--scope-approval "Reference to the approved plan and its editing boundaries"` to `init`. Use a real, non-sensitive reference. Check that each change falls inside that grant. This option records existing edit permission. It cannot authorize new work, charges or external processing. Keep any explicit requirement for per-edit approval.
 
@@ -58,7 +70,7 @@ If the user has authorized edits across the campaign, add `--scope-approval "Ref
 
 Build from the approved sources, for example with `latexmk -pdf -halt-on-error -interaction=nonstopmode main.tex`. Inspect the log and rendered pages. Apply the venue's rules for counted pages, references, appendix and anonymity. Record commands, results, source snapshot, run IDs, adverse results, claim-to-artifact links, open issues and reviewer identity in an immutable verification note. Store evidence outside the writable manuscript tree or retain versioned copies. Compute the PDF hash with `sha256sum main.pdf`.
 
-Create a review JSON for the current PDF. This example shows a revision. Replace values with actual evidence. Use paths relative to the review file or absolute paths.
+Create a review JSON for the current PDF. The example below shows the shared revision fields. For schema 2 also include the [writing and scientific receipt](writing-workflow.md#stage-a-draft) before staging. Replace values with actual evidence. Use paths relative to the review file or absolute paths.
 
 ```json
 {
@@ -82,7 +94,7 @@ Create a review JSON for the current PDF. This example shows a revision. Replace
 }
 ```
 
-For the baseline omit `parent_sha256`, `scope_approval` and `history`, and set `resolved` to `{}`. Use `"math": "unchanged"` when no math changed and no new verdict is needed. Otherwise supply `math_audit` and the most consequential verdict (`Refuted`, `Unresolved` or `Verified`). An open math finding persists until a new audit returns `Verified`.
+For a baseline omit `parent_sha256` and set `resolved` to `{}`. An edited schema 2 baseline requires scope approval and history. An unchanged or legacy baseline can omit both. Use `"math": "unchanged"` when no math changed and no new verdict is needed. Otherwise supply `math_audit` and the most consequential verdict (`Refuted`, `Unresolved` or `Verified`). An open math finding persists until a new audit returns `Verified`.
 
 List stable issue IDs in `blockers` and document their meaning in the verification note. A listed blocker persists until its ID appears in `resolved` with an evidence path. Record only newly verified resolutions. Every false check, open math finding or blocker prevents promotion. Do not stage a broken build or spend inference on a known regression. A diagnostic baseline may have open issues.
 
@@ -102,7 +114,7 @@ For a repeatability pilot, run `probe` on the staged baseline before `judge`. Ea
 
 Each development call uses the same `candidate.pdf` basename, fixed ordered peers and three permutations. Separate development and validation checkpoints prevent cross-use. The attempt directory contains `invocation.json`, `judge.log` and on success `report.pdf`, `report.md`, `report.json`. Development judgments also produce `feedback.json`. Review it for identifying quotations before sharing. Use `status` or `trajectory.json` for the chronology, including candidate hashes, anchors, outcome reasons and attempt paths. `state.json` is authoritative.
 
-For an agy author, use an interactive session or an authorized planning call in an isolated workspace. Provide only the approved draft, relevant evidence and inspected development feedback. For example, with the user's chosen model and a prepared brief, run `agy --mode plan --model "$AUTHOR_MODEL" --output-format json --print "$(cat brief.md)"`. Ask for each issue's source locator, evidence, classification, proposed wording or experiment, verification test and expected cost. Verify the response before approving work. Never embed an untrusted response in an executable shell command.
+Use [agent coordination](agent-coordination.md) for writing and [review provenance](provenance.md) for the private archive. Only one selected draft per iteration is judged.
 
 ## Follow the controller to completion
 
@@ -110,6 +122,9 @@ Each command prints the current phase, `next_action`, `finish_gate` and `revisio
 
 | Phase | Supervisor action |
 | --- | --- |
+| `pre_audit` | Address conditional findings or reconsider alternatives and record the next bounded decision. |
+| `audited` | Confirm the frozen scope and run `init` to freeze reviewer pools and protocol. |
+| `infeasible`, `reassessment_required` | Report the failed premise and evidence. Keep prior exposure and the approved budget visible. |
 | `baseline` | Verify and `stage` the baseline. Only run probes explicitly included in the plan. |
 | `revise`, legacy `review` | Inspect development feedback and the frozen judge configuration. Verify and address the next substantive issues, then `stage` the distinct revision. No human disposition is needed for a warning. |
 | `staged` | Run `judge`. |
@@ -128,4 +143,4 @@ Only `next_action=report` identifies a controller finish gate. A zero exit indic
 
 Development requires the standard protocol, actual vision, matching ordered peers, verified sanity, Accept or Strong Accept, no veto cap, none/minor severity and at least two of three anchors beaten in both orders. Three ties earn no consistent wins. Treat this rule as provisional. Pairwise features already contribute to calibration. Track `calibration.positioning.single_shot_llr_vs_prior` separately from oracle merit. The reported interval is not a paired revision test.
 
-The baseline counts as iteration zero. Stop after two revisions without a newly resolved issue ID or the configured one to five revisions. A verified correction can displace a better-scoring draft. The best index is advisory and the controller never changes sources. Development success freezes the current candidate. For full validation, require the held-out development criteria plus a scored elite assessment with verified sanity, some order consistency and an accepted score above 50%. This last threshold is a conservative review rule for this workflow. It is not a calibrated acceptance probability.
+The baseline counts as iteration zero. Stop after two revisions without a newly resolved substantive issue or the configured one to five revisions. Legacy records count all new resolutions. In schema 2, cosmetic edits and additional experiments without a verified contribution do not reset the plateau counter. A verified correction can displace a better-scoring draft. The best index is advisory and the controller never changes sources. Development success freezes the current candidate. For full validation, require the held-out development criteria plus a scored elite assessment with verified sanity, some order consistency and an accepted score above 50%. This last threshold is a conservative review rule for this workflow. It is not a calibrated acceptance probability.
