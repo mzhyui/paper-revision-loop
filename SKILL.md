@@ -1,6 +1,6 @@
 ---
 name: paper-revision-loop
-description: Supervise paper revision from feasibility and published-method review through direction-preserving drafts, alternative writers, blind P-Accept evaluation and a private review archive. Use for pre-audits, bounded campaigns, repeatability pilots and resumption in Codex, Claude Code or Antigravity. (v2026.12.18.1)
+description: Supervise paper revision from feasibility and published-method review through direction-preserving drafts, alternative writers, blind P-Accept evaluation and a private review archive. Use for pre-audits, bounded campaigns, repeatability pilots and resumption in Codex, Claude Code or Antigravity. (v2026.12.18.2)
 ---
 
 # Paper Revision Loop

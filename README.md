@@ -6,7 +6,8 @@ Audit feasibility and published alternatives, compare writing candidates under a
 
 From the [skills collection](https://github.com/mzhyui/skills) checkout,
 initialize this skill at the pinned commit and install it for your platform.
-The private repository requires Forgejo SSH access on port 2222.
+The submodule uses GitHub SSH. To update an existing checkout after the move
+to GitHub, run `git submodule sync -- paper-revision-loop` first.
 
 ```sh
 git submodule update --init -- paper-revision-loop
@@ -16,10 +17,12 @@ python3 scripts/install_skill.py --target codex ./paper-revision-loop
 Use `--target claude` for Claude Code or `--target agy` for Antigravity.
 Install `edit-paper-with-history` on every writing host. For cross-harness writing, also install `harness-delegate` on the supervisor host. The Python controller uses the standard library. The [controller guide](references/controller.md) covers the separate P-Accept installation, pre-audit and private archive.
 
-To work on the standalone repository, clone it directly.
+To use the public repository without SSH, clone it over HTTPS and install
+from that directory. Run these commands from the collection root.
 
 ```sh
-git clone ssh://git@git.mzhyui.cn:2222/skills/paper-revision-loop.git
+git clone https://github.com/mzhyui/paper-revision-loop.git ../paper-revision-loop
+python3 scripts/install_skill.py --target codex ../paper-revision-loop
 ```
 
 ## Test
