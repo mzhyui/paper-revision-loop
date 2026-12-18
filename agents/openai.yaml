@@ -1,4 +1,4 @@
 interface:
   display_name: "Paper Revision Loop"
-  short_description: "Audit feasibility and revise papers with blind reviews"
-  default_prompt: "Use $paper-revision-loop to audit feasibility and published alternatives before writing, preserve the research direction and style, and archive reviews through the authorized finish gate."
+  short_description: "Revise papers with exact histories and optional blind reviews"
+  default_prompt: "Use $paper-revision-loop to audit the research direction, revise the paper in this session, and verify the draft and edit history."

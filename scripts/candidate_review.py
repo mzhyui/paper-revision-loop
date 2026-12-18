@@ -6,7 +6,7 @@ import math
 import shutil
 from pathlib import Path
 
-from campaign_audit import document, fields, named, records
+from campaign_audit import EXTERNAL_EDITOR, document, fields, named, records
 from provenance import save
 from revision_checks import Record, digest, pdf_hash, require, string
 
@@ -54,8 +54,8 @@ def stage_selection(folder: Path, base: Path, row: Record, frozen: Record, sha: 
                 "Only a pre-audited unedited baseline can skip writing")
         require("candidates" not in row, "Unchanged baseline cannot include new drafts")
         return selected
-    require(row.get("editing_skill") == "edit-paper-with-history",
-            "Use edit-paper-with-history for all writing")
+    editor = frozen.get("editing_skill", EXTERNAL_EDITOR)
+    require(row.get("editing_skill") == editor, f"Use {editor} for all writing")
     string(row.get("scope_approval"), "scope_approval")
     brief = base / string(row.get("brief"), "writing brief")
     shutil.copyfile(brief, folder / "brief.md")
@@ -105,9 +105,13 @@ def prepare(folder: Path, path: Path, review: Record, state: Record, sha: str) -
     if state["iterations"]:
         notes["revision_plan"] = "revision_plan.md"
         notes["review_response"] = "review_response.md"
-        prior = state["attempts"][-1]
-        require(row.get("responds_to") == prior["report_sha256"],
-                "Respond to the preceding development report")
+        if state["config"].get("mode") == "revision-only":
+            prior = state["iterations"][-1]
+            require(row.get("responds_to") == state["artifacts"][prior["directory"] + "/review.json"],
+                    "Respond to the preceding local review")
+        else:
+            require(row.get("responds_to") == state["attempts"][-1]["report_sha256"],
+                    "Respond to the preceding development report")
     for key, name in notes.items():
         source = (path.parent / string(row.get(key), key)).resolve()
         expected = review["evidence_sha256"].setdefault(str(source), digest(source))

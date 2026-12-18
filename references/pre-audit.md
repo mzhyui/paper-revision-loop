@@ -49,8 +49,9 @@ For a feasible decision supply the following additional JSON fields. Text fields
 | `comparisons` | Map required method or ablation IDs to their definitions, including costs and matched conditions. Give every required arm an ID. |
 | `simple_baseline`, `competitive_baseline` | IDs in `comparisons`. Explain any shared choice. |
 | `evaluation_plan` | Protocol, inputs, units, controls, anticipated failures, analyses, resource budget and decision rules. |
-| `writing`, `editing_skill` | [Writing specification](writing-workflow.md) and path to the actual editing SKILL.md. |
-| `writers` | Map authorized writer IDs to [harness and model](agent-coordination.md). |
+| `writing` | [Writing specification](writing-workflow.md). |
+| `editing_skill` | Optional. Omit or use `bundled` for the [included guide](editing.md). To select the full external editor, supply its actual `edit-paper-with-history/SKILL.md` path. |
+| `writers` | Optional. Defaults to `{"solo": <controller>}` with the current actor. For alternatives map authorized writer IDs to [harness and model](agent-coordination.md). |
 | `existing_pdf` | Optional path when staging an untouched baseline. |
 
 Paths resolve from the audit file. The controller stores each submitted decision in `pre_audit/attempt_NN/verdict.json`. A feasible attempt also produces readable question, literature, method comparison, feasibility and evaluation records. The code checks structure, identity and completeness. The supervisor checks the science and primary sources.

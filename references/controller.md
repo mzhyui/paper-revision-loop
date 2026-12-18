@@ -1,6 +1,61 @@
 # Controller guide
 
-Use Python 3.10+ on a POSIX host with `flock`. The controller uses the standard library. Install [P-Accept](https://github.com/mikutyan4/P-Accept) separately in its own environment. The report adapter targets package 3.0.0 (inspected revision `c273cfe`, report pipeline `v2.5`). Pin that checkout, dependencies, calibration weights and Codex CLI in the campaign record. Verify `p-accept evaluate --help` and `codex --version` in the execution environment.
+Use Python 3.10+ on a POSIX host with `flock`. The controller uses the standard library. Run `python3 scripts/revision_loop.py doctor` from the skill directory for a local setup check. Run the controller from the manuscript workspace using its absolute path.
+
+## Pre-audit and initialization
+
+New campaigns use schema 2. The supervisor can run from Codex, Claude Code or Agy. Use the same controller path on that host. Prepare the [scientific pre-audit](pre-audit.md) first. Choose a private run path outside Git. The first audit creates the directory. Later audit decisions use the same directory.
+
+```bash
+LOOP=/path/to/paper-revision-loop/scripts/revision_loop.py
+RUN="$HOME/paper-runs/study-01"
+NOTES=/private/preparation
+python3 "$LOOP" --help
+python3 "$LOOP" --run "$RUN" pre-audit --audit "$NOTES/audit.json"
+python3 "$LOOP" --run "$RUN" status
+```
+
+Only a feasible audit opens `init`. For an existing schema 1 campaign, use `status` directly. The legacy receipt and phase rules still work without adding retroactive records.
+
+## Revision-only campaign
+
+Use this path by default. Leave `writers` and `editing_skill` out of the audit for one writer in the current session with the [bundled guide](editing.md). Keep the actual controller harness and model in the audit. Use a real scope grant, either at initialization or in the review for each edit. The [worked example](solo-example.md) shows the complete inputs for one correction.
+
+```bash
+python3 "$LOOP" --run "$RUN" init --max-revisions 3
+```
+
+This freezes `mode=revision-only` and the audited venue. No peer PDFs, evaluation account, extra agent or external editing skill are needed. The scientific pre-audit, manuscript PDF, verification and edit histories still apply. Record model assessments only if they actually occurred.
+
+1. [Prepare a review](#prepare-a-review) with the [writing fields](writing-workflow.md#stage-a-draft). Stage an existing unedited baseline if available or a verified new draft. Read the returned checks and remaining budget.
+2. At `stage` correct the outstanding issues. At `stage_or_finish` continue authorized work if any remains. For a revision use the preceding iteration's `review_sha256` as `responds_to` and its `pdf_sha256` as `parent_sha256`. Document how each finding was handled. Stage only a distinct draft.
+3. At `stage_or_finish` with the requested work complete, record a specific reason. The controller checks the current evidence and closes at `revision_complete`. Unresolved blockers prevent this action. Two revisions without new substantive resolutions or an exhausted budget automatically close development at `plateau` or `budget_exhausted`. At any finish gate verify the archive and report remaining concerns.
+
+```bash
+python3 "$LOOP" --run "$RUN" stage --pdf main.pdf --review "$NOTES/review.json"
+python3 "$LOOP" --run "$RUN" status
+# Only when stage_or_finish permits closeout and the work is complete
+python3 "$LOOP" --run "$RUN" finish --reason "Verified the revised introduction against both baselines."
+python3 "$LOOP" --run "$RUN" verify
+```
+
+Revision-only campaigns keep `best` and `validation` null and have no judge attempts. Report what the supervisor actually checked. The mode is fixed at initialization. For a new evaluated campaign preserve prior exposure and approvals.
+
+## Optional evaluation setup
+
+Only follow this section for a requested blind evaluation. The controller supports [P-Accept](https://github.com/mikutyan4/P-Accept) 3.0.0, revision `c273cfe`, report pipeline `v2.5`. Install the Codex CLI on the judging host even if a different assistant supervises. Authenticate with `codex login` or configure a [custom provider](#choose-the-codex-provider).
+
+```bash
+SCRIPTS=/path/to/paper-revision-loop/scripts
+python3 "$SCRIPTS/install_p_accept.py"
+python3 "$SCRIPTS/revision_loop.py" doctor --mode p-accept --model "codex:$JUDGE_MODEL"
+```
+
+The installer needs Python with `venv` and pip support. It verifies the GitHub archive SHA-256 before building under `~/.local/share/paper-revision-loop/p-accept-c273cfe/`, checks dependencies, the package version, calibration file and CLI, and writes package versions to `install.json`. Dependencies resolve at installation time. Keep that receipt, calibration hashes and Codex version with the campaign. Repeating the command verifies the existing installation. Use `--dest DIR` for another fresh location or `--archive FILE` for a cached copy of the pinned source. Dependencies may still need network access.
+
+The controller checks an explicit `--p-accept PATH` first, otherwise PATH and then the default installation. Check the path returned by `doctor`. Use the same override for all evaluation commands. No installation occurs during a campaign.
+
+Doctor checks the CLI and login locally. For a custom provider, pass the same `--codex-provider ID` to doctor and init. A configured credential or local login leaves `model_access` at `not_checked`. Only with permission for a potentially billable request, add `--probe-model` to the doctor command above. It uses the P-Accept environment's Python and adapter for one synthetic image test with the named model, without any paper or peer data. A failed probe can also mean an incorrect response to the image.
 
 ## Choose the Codex provider
 
@@ -20,22 +75,9 @@ Add `--codex-provider custom` to the `init` command below. Pass `--p-accept "$PA
 
 For standalone P-Accept, prefix the usual evaluation options with `python3 "$SCRIPTS/p_accept_codex.py" --codex-provider custom --p-accept "$PA" evaluate --model "codex:$JUDGE_MODEL"`. Use separate checkpoints for different endpoints. Only this process tree receives the temporary launcher. It preserves the empty working directory, read-only sandbox, disabled tools and ignored user configuration. Codex receives the bearer credential through a process environment variable. Other user settings, including hooks and MCP servers, stay outside the judge.
 
-## Pre-audit and initialization
-
-New campaigns use schema 2. The supervisor can run from Codex, Claude Code or Agy. Use the same controller path on that host. Prepare the [scientific pre-audit](pre-audit.md) first. Choose a private run path outside Git. The first audit creates the directory. Later audit decisions use the same directory.
-
-```bash
-LOOP=/path/to/paper-revision-loop/scripts/revision_loop.py
-RUN="$HOME/paper-runs/study-01"
-NOTES=/private/preparation
-python3 "$LOOP" --help
-python3 "$LOOP" --run "$RUN" pre-audit --audit "$NOTES/audit.json"
-python3 "$LOOP" --run "$RUN" status
-```
-
-Only a feasible audit opens `init`. For an existing schema 1 campaign, use `status` directly. The legacy receipt and phase rules still work without adding retroactive records.
-
 ## Freeze the inputs
+
+For **P-Accept only**, use `--mode p-accept`. Existing initialization commands with evaluation options still select this mode. Partial options fail before the campaign is initialized.
 
 Prepare exactly ten relevant accepted PDFs per directory, lowercase `.pdf`, plus P-Accept's `peer_provenance.json` keyed by filename. Use the same venue spelling and reference year throughout. Each entry looks like this.
 
@@ -56,7 +98,7 @@ Use local verified copies or P-Accept's `search-peers` workflow after checking i
 Development and validation accept main, poster, accept, accepted, spotlight, oral or award. Elite accepts only spotlight, oral or award. Preserve the venue distribution. If tier distinctions are unavailable, report that evaluator discrimination is unverified. Never fabricate labels. Omit `--elite` at initialization for a declared Stage 1 only assessment, which always ends with human review.
 
 ```bash
-python3 "$LOOP" --run "$RUN" init \
+python3 "$LOOP" --run "$RUN" init --mode p-accept \
   --venue ICLR --year 2027 --ref-year 2026 --model "codex:$JUDGE_MODEL" \
   --dev refs_dev --val refs_val --elite refs_elite \
   --seed 42 --workers 6 --max-revisions 3 --timeout 3600
@@ -68,7 +110,7 @@ If the user has authorized edits across the campaign, add `--scope-approval "Ref
 
 ## Prepare a review
 
-Build from the approved sources, for example with `latexmk -pdf -halt-on-error -interaction=nonstopmode main.tex`. Inspect the log and rendered pages. Apply the venue's rules for counted pages, references, appendix and anonymity. Record commands, results, source snapshot, run IDs, adverse results, claim-to-artifact links, open issues and reviewer identity in an immutable verification note. Store evidence outside the writable manuscript tree or retain versioned copies. Compute the PDF hash with `sha256sum main.pdf`.
+For either mode, build from the approved sources, for example with `latexmk -pdf -halt-on-error -interaction=nonstopmode main.tex`. Inspect the log and rendered pages. Apply the venue's rules for counted pages, references, appendix and anonymity. Record commands, results, source snapshot, run IDs, adverse results, claim-to-artifact links, open issues and reviewer identity in an immutable verification note. Store evidence outside the writable manuscript tree or retain versioned copies. Compute the PDF hash with `sha256sum main.pdf` or `shasum -a 256 main.pdf`.
 
 Create a review JSON for the current PDF. The example below shows the shared revision fields. For schema 2 also include the [writing and scientific receipt](writing-workflow.md#stage-a-draft) before staging. Replace values with actual evidence. Use paths relative to the review file or absolute paths.
 
@@ -100,7 +142,7 @@ List stable issue IDs in `blockers` and document their meaning in the verificati
 
 Staging copies the candidate and stores the review, absolute evidence paths and hashes. Keep every referenced file in place and unchanged through validation. Snapshot append-only histories first. A revision that omits `scope_approval` inherits the reference recorded at initialization. Otherwise supply the actual authorization in the review. Existing runs can reuse the same applicable reference across reviews. An explicit blank value is invalid. History and verification are required for every revision. The supervisor checks scope and accuracy.
 
-## Execute
+## Execute a P-Accept review
 
 ```bash
 python3 "$LOOP" --run "$RUN" stage --pdf main.pdf --review review.json
@@ -108,7 +150,7 @@ python3 "$LOOP" --run "$RUN" status
 python3 "$LOOP" --run "$RUN" judge
 ```
 
-Only `probe`, `judge`, `resume` and `validate` invoke external inference. Each accepts `--p-accept /absolute/path/to/p-accept`. The launcher hash is checked after first use. Pin the environment separately since an unchanged launcher can load changed packages.
+The only campaign commands that invoke external inference are `probe`, `judge`, `resume` and `validate`. Each accepts `--p-accept /absolute/path/to/p-accept`. The launcher hash is checked after first use. Pin the environment separately since an unchanged launcher can load changed packages.
 
 For a repeatability pilot, run `probe` on the staged baseline before `judge`. Each explicitly requested probe uses `--no-cache` and leaves selection unchanged. Within budget, compare five independent repetitions, recording score spread, order flips, tiers and consistent wins. Test a known correction, additional evidence, presentation-only change and deliberately weakened copy in separate development-only trials. Never evaluate these controls against the holdout. Report observed variability instead of assuming a universal noise threshold.
 
@@ -126,7 +168,8 @@ Each command prints the current phase, `next_action`, `finish_gate` and `revisio
 | `audited` | Confirm the frozen scope and run `init` to freeze reviewer pools and protocol. |
 | `infeasible`, `reassessment_required` | Report the failed premise and evidence. Keep prior exposure and the approved budget visible. |
 | `baseline` | Verify and `stage` the baseline. Only run probes explicitly included in the plan. |
-| `revise`, legacy `review` | Inspect development feedback and the frozen judge configuration. Verify and address the next substantive issues, then `stage` the distinct revision. No human disposition is needed for a warning. |
+| `revise`, legacy `review` | Inspect the latest review. In revision-only mode follow [stage or finish](#revision-only-campaign). For evaluation inspect development feedback and the frozen judge configuration. Verify and address the next substantive issues, then `stage` the distinct revision. No human disposition is needed for a warning. |
+| `revision_complete` | Report the local revision, evidence and limitations. No external judgment occurred. |
 | `staged` | Run `judge`. |
 | `judging`, `interrupted` | Wait for a live process. Recheck status. After the old process has stopped and a transient problem clears, use `resume` within budget with identical inputs. It creates a fresh output directory and reuses the development checkpoint. |
 | `ready` | Development is closed, even if the baseline qualified immediately. Run the authorized `python3 "$LOOP" --run "$RUN" validate` once on the frozen PDF. |
@@ -139,7 +182,7 @@ Only `next_action=report` identifies a controller finish gate. A zero exit indic
 
 `warn` and `insufficient_tiers` mean the judge has not demonstrated tier discrimination. Record the limitation without assuming its cause. Neither result can become `best`, reach `ready` or authorize validation. Repeated warnings alone cannot end development. For example, a baseline and two improved revisions with warnings, no plateau and a three-revision budget leave one revision. Continue the evidence and writing checks. An older `review` record remains readable in place and accepts the next revision directly. `--review-note` is optional context and has no effect on eligibility.
 
-## Interpret the decision
+## Interpret the P-Accept decision
 
 Development requires the standard protocol, actual vision, matching ordered peers, verified sanity, Accept or Strong Accept, no veto cap, none/minor severity and at least two of three anchors beaten in both orders. Three ties earn no consistent wins. Treat this rule as provisional. Pairwise features already contribute to calibration. Track `calibration.positioning.single_shot_llr_vs_prior` separately from oracle merit. The reported interval is not a paired revision test.
 

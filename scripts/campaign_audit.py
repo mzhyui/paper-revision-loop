@@ -12,6 +12,8 @@ from provenance import record_tree, require_new_outputs, save
 from revision_checks import Record, digest, pdf_hash, read_json, require, string
 
 HARNESSES = ("codex", "claude", "agy")
+BUNDLED_EDITOR = Path(__file__).resolve().parents[1] / "references" / "editing.md"
+EXTERNAL_EDITOR = "edit-paper-with-history"
 VERDICTS = ("conditional", "reformulate", "infeasible", "feasible")
 DIRECTION = ("problem", "question", "method", "contribution", "claims", "evaluation",
              "supporting_questions", "exclusions", "invalidation")
@@ -94,20 +96,26 @@ def validate_science(data: Record, folder: Path) -> None:
 
 def freeze(source: Path, data: Record, folder: Path) -> Record:
     fields(data.get("writing"), WRITING, "writing")
-    writers = named(data, "writers")
+    writers = named(data, "writers") if "writers" in data else {"solo": data["controller"]}
     require({"merge", "unchanged"}.isdisjoint(writers), "Reserved writer ID")
     for writer in writers.values():
         actor(writer)
-    editor = source.parent / string(data.get("editing_skill"), "editing_skill")
-    require(editor.name == "SKILL.md" and
-            re.search(r"^name: edit-paper-with-history\s*$", editor.read_text(encoding="utf-8"), re.M),
-            "Use the edit-paper-with-history skill")
+    choice = string(data.get("editing_skill", "bundled"), "editing_skill")
+    if choice == "bundled":
+        editor = folder / "editing.md"
+        shutil.copyfile(BUNDLED_EDITOR, editor)
+    else:
+        editor = source.parent / choice
+        require(editor.name == "SKILL.md" and
+                re.search(r"^name: edit-paper-with-history\s*$", editor.read_text(encoding="utf-8"), re.M),
+                "Use the edit-paper-with-history skill")
     save(folder / "research_direction.md", document("Research direction", data["direction"], DIRECTION)
          + document("Required comparisons", data["comparisons"], tuple(data["comparisons"]))
          + "\n" + data["evaluation_plan"] + "\n")
     save(folder / "writing_spec.md", document("Writing specification", data["writing"], WRITING))
     frozen = dict(controller=data["controller"], writers=writers, comparisons=data["comparisons"],
                   venue=data["writing"]["venue"],
+                  editing_skill="bundled" if choice == "bundled" else EXTERNAL_EDITOR,
                   direction_sha256=digest(folder / "research_direction.md"),
                   writing_sha256=digest(folder / "writing_spec.md"), editor_sha256=digest(editor))
     if "existing_pdf" in data:

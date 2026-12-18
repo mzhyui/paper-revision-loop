@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Manage one supervised paper revision campaign. Only explicit judge commands call P-Accept."""
+"""Manage supervised paper revisions. External evaluation is optional."""
 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -18,6 +16,8 @@ from pathlib import Path
 
 from campaign_audit import pre_audit
 from candidate_review import SUBSTANTIVE, prepare
+from environment_checks import doctor, validate_model
+from install_p_accept import find_judge
 from provenance import record_attempt, record_tree, require_new_outputs, save, verify_archive, write_index
 from p_accept_codex import judge_environment, provider_record
 from revision_checks import (
@@ -29,7 +29,7 @@ from revision_checks import (
 # "review" is the nonterminal warning phase written by older v1 campaigns.
 NEXT_ACTION = {
     "pre_audit": "pre-audit", "audited": "init", "infeasible": "report",
-    "reassessment_required": "report",
+    "reassessment_required": "report", "revision_complete": "report",
     "baseline": "stage", "revise": "stage", "review": "stage",
     "staged": "judge", "judging": "wait_or_resume", "interrupted": "resume",
     "ready": "validate", "validation_started": "inspect_validation",
@@ -59,6 +59,10 @@ def summary(state: Record) -> Record:
             return dict(audit, phase=phase, next_action=action,
                         finish_gate=phase if action == "report" else None,
                         revisions_remaining=None)
+    if "mode" in state["config"]:
+        audit["mode"] = state["config"]["mode"]
+    if "finish_reason" in state:
+        audit["finish_reason"] = state["finish_reason"]
     limit = state["config"]["max_revisions"]
     rows = []
     for item in state["iterations"]:
@@ -68,6 +72,10 @@ def summary(state: Record) -> Record:
                     item.get("result", {}))
         if "selection" in item:
             rows[-1]["selection"] = item["selection"]
+        if audit.get("mode") == "revision-only":
+            rows[-1]["review_sha256"] = state["artifacts"][item["directory"] + "/review.json"]
+    if audit.get("mode") == "revision-only" and phase == "revise" and not rows[-1]["blocked"]:
+        action = "stage_or_finish"
     return audit | {key: state[key] for key in ("phase", "best", "plateau", "validation", "attempts")} | {
         "iterations": rows, "max_revisions": limit,
         "revisions_remaining": limit - max(0, len(rows) - 1),
@@ -101,30 +109,26 @@ def begin(root: Path, source: Path) -> None:
 
 def init(root: Path, state: Record, args: argparse.Namespace) -> None:
     require(state["phase"] == "audited", "Complete a feasible pre-audit before init")
-    require(1900 <= args.ref_year <= args.year <= 2200, "Check target and reference years")
-    require(args.workers > 0 and args.timeout > 0, "Workers and timeout must be positive")
-    for spec in [args.model] + ([args.ensemble_model] if args.ensemble_model is not None else []):
-        require(bool(re.fullmatch(r"codex:[A-Za-z0-9][A-Za-z0-9._/-]*", spec)),
-                "Choose an explicit codex:MODEL")
-    require(args.model != args.ensemble_model, "Choose distinct ensemble models")
-    config = {k: getattr(args, k) for k in ("venue", "year", "ref_year", "model", "ensemble_model",
-                                            "workers", "seed", "timeout", "max_revisions")}
-    config["venue"] = string(args.venue, "venue")
-    require(config["venue"] == state["frozen"]["venue"], "Venue differs from the writing specification")
+    options = ("model", "ensemble_model", "year", "ref_year", "dev", "val", "elite",
+               "codex_provider", "p_accept_release", "workers", "seed", "timeout")
+    has_options = any(getattr(args, key) is not None for key in options)
+    mode = args.mode or ("p-accept" if has_options else "revision-only")
+    config = dict(mode=mode, max_revisions=args.max_revisions, venue=state["frozen"]["venue"])
+    if args.venue is not None:
+        require(string(args.venue, "venue") == config["venue"], "Venue differs from the writing specification")
     if args.scope_approval is not None:
         config["scope_approval"] = string(args.scope_approval, "campaign scope_approval")
-    if args.codex_provider is not None:
-        config["codex_provider"] = provider_record(args.codex_provider)
-    groups = {"dev": args.dev, "val": args.val}
-    if args.elite:
-        groups["elite"] = args.elite
+    if mode == "revision-only":
+        require(not has_options, "Remove evaluation options for revision-only mode")
+        groups = {}
+    else:
+        groups = evaluation_config(args, config)
     manifest = root / "campaign_manifest.json"
     require_new_outputs(root, *groups, manifest.name)
     pools, seen = {}, set()
     for group, directory in groups.items():
         pools[group] = peer_manifest(directory, group, config, seen)
     state.update(config=config, pools=pools, phase="baseline")
-    config["p_accept_release"] = string(args.p_accept_release, "P-Accept release")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         staging = Path(tmp)
         for group, directory in groups.items():
@@ -140,6 +144,29 @@ def init(root: Path, state: Record, args: argparse.Namespace) -> None:
     persist(root, state)
 
 
+def evaluation_config(args: argparse.Namespace, config: Record) -> dict[str, Path]:
+    for key in ("year", "ref_year", "model", "dev", "val"):
+        require(getattr(args, key) is not None, f"P-Accept requires --{key.replace('_', '-')}")
+    defaults = {"workers": 6, "timeout": 3600, "seed": 42, "p_accept_release": "3.0.0"}
+    for key, default in defaults.items():
+        value = getattr(args, key)
+        config[key] = default if value is None else value
+    require(1900 <= args.ref_year <= args.year <= 2200, "Check target and reference years")
+    require(config["workers"] > 0 and config["timeout"] > 0, "Workers and timeout must be positive")
+    validate_model(args.model)
+    if args.ensemble_model is not None:
+        validate_model(args.ensemble_model)
+    require(args.model != args.ensemble_model, "Choose distinct ensemble models")
+    config.update(year=args.year, ref_year=args.ref_year, model=args.model, ensemble_model=args.ensemble_model)
+    config["p_accept_release"] = string(config["p_accept_release"], "P-Accept release")
+    if args.codex_provider is not None:
+        config["codex_provider"] = provider_record(args.codex_provider)
+    groups = {"dev": args.dev, "val": args.val}
+    if args.elite:
+        groups["elite"] = args.elite
+    return groups
+
+
 def verify_pool(root: Path, state: Record, group: str) -> None:
     observed = peer_manifest(root / group, group, state["config"], set())
     require(observed == state["pools"][group], f"Frozen {group} reference pool changed")
@@ -153,7 +180,7 @@ def stage(root: Path, state: Record, args: argparse.Namespace) -> None:
     sha = pdf_hash(args.pdf)
     require(all(sha != peer["sha256"] for pool in state["pools"].values()
                 for peer in pool["peers"].values()), "Candidate matches a peer")
-    require(all(sha != item["pdf_sha256"] for item in items), "Draft was already evaluated")
+    require(all(sha != item["pdf_sha256"] for item in items), "Draft was already evaluated or staged")
     review = review_record(args.review, sha, items[-1] if items else None,
                            state["config"].get("scope_approval"))
     directory = root / f"iter_{index:02d}"
@@ -168,13 +195,18 @@ def stage(root: Path, state: Record, args: argparse.Namespace) -> None:
         if state["version"] == 2:
             item["selection"] = prepare(folder, args.review, review, state, sha)
         folder.rename(directory)
+    local = state["config"].get("mode") == "revision-only"
     if state["version"] == 2:
         record_tree(root, state, directory)
         if items:
-            prior = state["attempts"][-1]["directory"]
+            prior = (items if local else state["attempts"])[-1]["directory"]
             state["responses"][prior] = str(directory.relative_to(root) / "review_response.md")
     items.append(item)
-    state["phase"] = "staged"
+    if local:
+        update_progress(state)
+        state["phase"] = revision_phase(state)
+    else:
+        state["phase"] = "staged"
     persist(root, state)
 
 
@@ -186,10 +218,9 @@ def check_draft(root: Path, item: Record) -> Path:
     return candidate
 
 
-def advance(state: Record, result: Record) -> None:
+def update_progress(state: Record) -> set[str]:
     items = state["iterations"]
     item = items[-1]
-    item["result"] = result
     index = item["index"]
     review = item["review"]
     previous = {issue for row in items[:-1] for issue in row["review"]["resolved"]}
@@ -198,7 +229,22 @@ def advance(state: Record, result: Record) -> None:
         impacts = item["selection"]["impact"]
         new_fixes = {issue for issue in new_fixes if impacts[issue] in SUBSTANTIVE}
     state["plateau"] = state["plateau"] + 1 if index and not new_fixes else 0
-    eligible = not review["blocked"] and result["sanity"] == "pass"
+    return new_fixes
+
+
+def revision_phase(state: Record) -> str:
+    if state["iterations"][-1]["index"] >= state["config"]["max_revisions"]:
+        return "budget_exhausted"
+    return "plateau" if state["plateau"] >= 2 else "revise"
+
+
+def advance(state: Record, result: Record) -> None:
+    items = state["iterations"]
+    item = items[-1]
+    item["result"] = result
+    index = item["index"]
+    new_fixes = update_progress(state)
+    eligible = not item["review"]["blocked"] and result["sanity"] == "pass"
     if eligible:
         best = state["best"]
         if (best is None or new_fixes or not result["reasons"]
@@ -208,13 +254,8 @@ def advance(state: Record, result: Record) -> None:
         state["phase"] = "blocked"
     elif eligible and not result["reasons"]:
         state["phase"] = "ready"
-    elif index >= state["config"]["max_revisions"]:
-        state["phase"] = "budget_exhausted"
-    elif state["plateau"] >= 2:
-        state["phase"] = "plateau"
     else:
-        # Warnings rule out selection, but the author can still resolve verified issues.
-        state["phase"] = "revise"
+        state["phase"] = revision_phase(state)
 
 
 def command(root: Path, state: Record, mode: str, binary: str, candidate: Path, out: Path) -> list[str]:
@@ -253,6 +294,7 @@ def invoke(cmd: list[str], out: Path, timeout: int, env: dict[str, str] | None =
 
 
 def evaluate(root: Path, state: Record, args: argparse.Namespace) -> None:
+    require(state["config"].get("mode") != "revision-only", "No inference in revision-only mode")
     mode = args.action
     final = mode == "validate"
     allowed = {"judge": ("staged",), "resume": ("interrupted", "judging"),
@@ -272,7 +314,7 @@ def evaluate(root: Path, state: Record, args: argparse.Namespace) -> None:
     if final and "elite" in state["pools"]:
         verify_pool(root, state, "elite")
     candidate = check_draft(root, item)
-    binary = shutil.which(args.p_accept)
+    binary = find_judge(args.p_accept)
     require(binary is not None, "P-Accept executable unavailable. Use --p-accept PATH")
     executable = str(Path(binary).absolute())
     fingerprint = digest(Path(executable))
@@ -346,8 +388,15 @@ def run_attempt(root: Path, state: Record, mode: str, executable: str, candidate
 
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--run", type=Path, required=True, help="Private campaign directory outside Git")
+    cli.add_argument("--run", type=Path, help="Private directory outside Git, required except for doctor")
     commands = cli.add_subparsers(dest="action", required=True)
+    health = commands.add_parser("doctor", allow_abbrev=False, help="Check dependencies without a campaign")
+    health.add_argument("--mode", choices=("revision-only", "p-accept"))
+    health.add_argument("--p-accept", help="Installed P-Accept 3.0 executable")
+    health.add_argument("--codex-provider", help="Active custom Responses provider ID")
+    health.add_argument("--model", help="Judge model as codex:MODEL")
+    health.add_argument("--probe-model", action="store_true",
+                        help="Send one synthetic image to the model. May incur charges.")
     audit = commands.add_parser("pre-audit", help="Record a research decision before writing")
     audit.add_argument("--audit", required=True, type=Path, help="Pre-audit JSON")
     change = commands.add_parser("direction-change", help="Close development for reassessment")
@@ -357,21 +406,22 @@ def parser() -> argparse.ArgumentParser:
     response.add_argument("--report-sha256", required=True)
     response.add_argument("--attempt", help="Attempt directory from status if hashes coincide")
     commands.add_parser("verify", help="Check archived evidence, peer pools and review records")
-    start = commands.add_parser("init", help="Freeze protocol and disjoint reference pools")
-    for name in ("venue", "model"):
-        start.add_argument("--" + name, required=True)
-    for name in ("year", "ref-year"):
-        start.add_argument("--" + name, type=int, required=True)
+    start = commands.add_parser("init", help="Start revision only or freeze a P-Accept protocol")
+    start.add_argument("--mode", choices=("revision-only", "p-accept"),
+                       help="Default to revision-only unless evaluation options are supplied")
+    start.add_argument("--venue", help="Defaults to the audited venue")
+    for name in ("year", "ref-year", "workers", "seed", "timeout"):
+        start.add_argument("--" + name, type=int)
     for name in ("dev", "val", "elite"):
-        start.add_argument("--" + name, type=Path, required=name != "elite")
-    start.add_argument("--p-accept-release", default="3.0.0", help="Declared P-Accept version and revision")
+        start.add_argument("--" + name, type=Path)
+    start.add_argument("--model", help="P-Accept judge as codex:MODEL")
+    start.add_argument("--p-accept-release", help="Declared P-Accept version and revision")
     start.add_argument("--ensemble-model", help="Optional second Codex model for final review")
     start.add_argument("--codex-provider", help="Freeze the active custom Responses provider ID")
-    start.add_argument("--workers", type=int, default=6)
-    start.add_argument("--seed", type=int, default=42)
-    start.add_argument("--timeout", type=int, default=3600, help="Seconds per evaluation")
     start.add_argument("--max-revisions", type=int, choices=range(1, 6), default=3)
     start.add_argument("--scope-approval", help="Reference to existing edit permission covering all revisions")
+    finish = commands.add_parser("finish", help="Conclude an unblocked revision-only review")
+    finish.add_argument("--reason", required=True, help="Why the authorized revision work is complete")
     submit = commands.add_parser("stage", help="Snapshot candidate.pdf and its review")
     submit.add_argument("--pdf", type=Path, required=True)
     submit.add_argument("--review", type=Path, required=True)
@@ -383,7 +433,7 @@ def parser() -> argparse.ArgumentParser:
         ("validate", "Spend the single held-out evaluation on the frozen finalist"),
     ):
         sub = commands.add_parser(name, help=help_text)
-        sub.add_argument("--p-accept", default="p-accept", help="Installed P-Accept 3.0 executable")
+        sub.add_argument("--p-accept", help="Installed P-Accept 3.0 executable")
     commands.add_parser("status", help="Print the trajectory without running a judge")
     return cli
 
@@ -427,6 +477,14 @@ def dispatch(root: Path, state: Record, args: argparse.Namespace) -> None:
         persist(root, state)
     elif args.action == "init":
         init(root, state, args)
+    elif args.action == "finish":
+        require(state["config"].get("mode") == "revision-only" and state["phase"] == "revise",
+                "Only an open revision-only review can finish")
+        item = state["iterations"][-1]
+        require(not item["review"]["blocked"], "Resolve outstanding blockers before finishing")
+        check_draft(root, item)
+        state.update(phase="revision_complete", finish_reason=string(args.reason, "finish reason"))
+        persist(root, state)
     elif args.action in ("direction-change", "respond"):
         disposition(root, state, args)
     elif args.action == "stage":
@@ -437,8 +495,17 @@ def dispatch(root: Path, state: Record, args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    root = args.run.expanduser().resolve()
     try:
+        if args.action == "doctor":
+            result = doctor(args)
+            print(json.dumps(result, indent=2))
+            return 0 if result["ok"] else 1
+        require(args.run is not None, "Supply --run DIRECTORY before the campaign command")
+        if os.name != "posix" or sys.version_info < (3, 10):
+            raise ValueError("Use Python 3.10+ on a POSIX system with flock")
+        import fcntl
+
+        root = args.run.expanduser().resolve()
         if not root.exists():
             require(args.action == "pre-audit", "Begin with pre-audit --audit FILE")
             begin(root, args.audit)

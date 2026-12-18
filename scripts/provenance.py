@@ -91,7 +91,13 @@ def documents(state: Record) -> dict[str, Record | str]:
         lines.append(f"- {item['directory']} — {item['review']['summary']}")
     if state.get("direction_change"):
         lines.append("- See direction_change.md for the proposed change and its evidence.")
-    lines.extend(["", "Development ratings are comparative. Submission requires human judgment.", ""])
+    if state["config"].get("mode") == "revision-only":
+        lines.extend(["", "Revision only. No external evaluation or validation."])
+        if "finish_reason" in state:
+            lines.append(state["finish_reason"])
+        lines.extend(["Submission requires human judgment.", ""])
+    else:
+        lines.extend(["", "Development ratings are comparative. Submission requires human judgment.", ""])
     return {"review_index.json": {"attempts": reviews, "phase": state["phase"],
                                  "responses": state.get("responses", {})},
             "artifact_hashes.json": state["artifacts"],

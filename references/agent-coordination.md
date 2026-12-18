@@ -1,6 +1,6 @@
 # Controller and writing agents
 
-Codex, Claude Code and Antigravity can each supervise or write. Record the actual current session as `controller`. Specify writers independently, using the same IDs for the campaign. Reserve `merge` and `unchanged` for selection decisions. The P-Accept judge uses the existing Codex adapter regardless of the supervisor.
+Codex, Claude Code and Antigravity can each supervise or write. Record the actual current session as `controller`. By default omit `writers` to assign the current session as `solo`. Use the bundled editor directly and record a self-review. No delegate or other agent is needed. For multiple authorized writers specify their identities independently, using the same IDs for the campaign. Reserve `merge` and `unchanged` for selection decisions. The P-Accept judge uses the existing Codex adapter regardless of the supervisor.
 
 ```json
 {
@@ -16,7 +16,7 @@ Substitute the approved models. One writer is sufficient for single-writer mode.
 
 ## Dispatch
 
-1. Confirm the authorized harnesses, models, review roles, budgets and workspace boundaries up front. Check the actual `edit-paper-with-history` installation on each writing host. Ensure the same skill version and selected references are available. For cross-harness delegation use `harness-delegate` for discovery, the scoped dispatch, receipt inspection and independent evaluation. Use the host's native agent mechanism when appropriate and authorized.
+1. Confirm the authorized harnesses, models, review roles, budgets and workspace boundaries up front. Give each writer the frozen editing guide or verify the selected external editor installation. Check the digest and selected references on each writing host. For optional cross-harness delegation use `harness-delegate` for discovery, the scoped dispatch, receipt inspection and independent evaluation. Use the host's native agent mechanism when appropriate and authorized.
 2. Prepare isolated copies from the same current source snapshot, including approved uncommitted work. Supply a shared brief with a source manifest digest, allowed files and locators, exact objective, frozen direction and writing specification, relevant verified evidence, approved style references, edits already authorized, required checks and output format. Share only inspected development feedback. Exclude the private run, other drafts, credentials, raw judge materials, peers and validation. A separate directory alone cannot isolate agents sharing an OS account. Use real access controls when required.
 3. Give each writer the same brief bytes. Ask for an independent draft, compiled review PDF, exact editing history and self-checks. Require the writer to cite the brief and editing skill hashes used. Keep the alternatives separate until review.
 
@@ -32,4 +32,4 @@ Here `BRIDGE` points to the installed `harness-delegate/scripts/harness_bridge.p
 
 Apply the same criteria to every candidate. First check scientific correctness, the required comparisons, adverse findings and fit to the frozen direction. Then compare argument, register, section conventions, explanations, evidence allocation and integration with surrounding text. Explain the evidence behind each assessment. Neither length nor judge score can replace this comparison.
 
-Select one draft, combine complementary passages under the editing skill or reject the set. For a merge, record which changes came from which candidate and verify the integrated paper from scratch. If rejected, retain the private comparison, repair within budget and avoid staging rejected drafts. Verify that approved sources are still current before integration. Resolve concurrent changes without overwriting them. Use the actual selected PDF for `stage`. Only this version goes to P-Accept.
+Select one draft, combine complementary passages under the frozen editor or reject the set. For a merge, record which changes came from which candidate and verify the integrated paper from scratch. If rejected, retain the private comparison, repair within budget and avoid staging rejected drafts. Verify that approved sources are still current before integration. Resolve concurrent changes without overwriting them. Use the actual selected PDF for `stage`. Only this version goes to P-Accept.

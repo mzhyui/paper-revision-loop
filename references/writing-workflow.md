@@ -2,9 +2,13 @@
 
 ## Before writing
 
-Use `edit-paper-with-history` for all substantive drafting, including a new baseline, individual alternatives, revisions and merges. Read its SKILL.md, the applicable style references and the user's exemplars. Confirm a scope declaration covering the campaign's paths, locators, objective, evidence, selections and exclusions. An already confirmed declaration can cover all in-scope rounds. Retain narrower per-edit confirmation rules when the author requires them. Follow the editing skill's exception and baseline procedures. If missing, restore that dependency before writing. An existing unedited PDF can be assessed directly.
+For all substantive drafting, alternatives, revisions and merges use the editor frozen at pre-audit. By default read the [bundled instructions](editing.md). The controller archives them in the feasible attempt's `editing.md`. Check their bytes against `status.frozen.editor_sha256` and use the archived version if the installed guide changes. Give writers a separate copy without access to private run files.
 
-Set `editing_skill` to that SKILL.md path in the audit. The `writing` object defines the persistent writing specification with the following text fields.
+If the author requests the full `edit-paper-with-history` workflow or its style references, supply the actual SKILL.md path as `editing_skill` in the audit. Follow its scope, baseline, style and exception procedures. Restore the matching version if unavailable. Older campaigns with no editor name in `frozen` use this external editor. Never substitute another editor mid-campaign.
+
+Read the author's exemplars. Confirm authorized paths, locators, objectives, evidence and exclusions. Existing approval can cover all in-scope rounds. Preserve any narrower per-edit confirmation rules.
+
+The `writing` object defines the persistent writing specification with the following text fields.
 
 | Field | What to record |
 |---|---|
@@ -57,20 +61,20 @@ For a range, enumerate the full declared population in `scope` independently of 
 }
 ```
 
-For an untouched baseline that matches the pre-audited PDF, use `selected` equal to `unchanged` and omit candidates. For every writing round including an edited baseline, include `scope_approval` or inherit it from initialization. Supply `history` for the integrated version, `brief` and the following fields. Replace the sample values with actual identities and SHA-256 digests. Provide one entry per frozen writer.
+For an untouched baseline that matches the pre-audited PDF, use `selected` equal to `unchanged` and omit candidates. For every writing round including an edited baseline, include `scope_approval` or inherit it from initialization. Supply `history` for the integrated version, `brief` and the following fields. Replace the sample values with actual identities and SHA-256 digests. Provide one entry per frozen writer. Use the frozen editor name (`bundled` or `edit-paper-with-history`) here, even if the audit took a path. For a solo run use `selected` equal to `solo`, use the current controller identity for `writer`, and record the session, starting sources, checks and outcome in the receipt.
 
 ```json
 {
-  "editing_skill": "edit-paper-with-history",
+  "editing_skill": "bundled",
   "candidates": {
-    "a": {
+    "solo": {
       "writer": {"harness": "agy", "model": "first-author-model-id"},
-      "brief_sha256": "digest of shared brief", "editor_sha256": "digest of editing SKILL.md",
-      "draft": "a/candidate.pdf", "history": "a/history.md", "receipt": "a/receipt.md",
+      "brief_sha256": "digest of shared brief", "editor_sha256": "value of status.frozen.editor_sha256",
+      "draft": "candidate.pdf", "history": "history.md", "receipt": "receipt.md",
       "assessment": "Restores the strongest comparator and explains the additional cost in Table 2."
     }
   }
 }
 ```
 
-For `merge`, include a text `merge_record` and a distinct integrated PDF. For every revision include `revision_plan` and `review_response` Markdown paths plus `responds_to` equal to the preceding completed development attempt's `report_sha256`. Follow the [provenance procedure](provenance.md). No new issue is required for a correction to be preserved.
+For `merge`, include a text `merge_record` and a distinct integrated PDF. For every revision include `revision_plan` and `review_response` Markdown paths plus `responds_to` equal to the preceding iteration's `review_sha256` in revision-only mode or the preceding completed development attempt's `report_sha256` for P-Accept. Follow the [provenance procedure](provenance.md). No new issue is required for a correction to be preserved.
